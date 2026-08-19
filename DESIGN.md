@@ -57,6 +57,24 @@ What actually gives an automated client away, and what this design does about ea
 
 That last row isn't hypothetical — it's a bug I hit and fixed while building this. My `build_headers()` advertised `Accept-Encoding: gzip, deflate, br`, but the `brotli` decoder package wasn't installed. RemoteOK served a Brotli-compressed response, httpx couldn't decode it, and the fetch failed with a UTF-8 decode error, which tripped the circuit breaker on the very first run. The fix wasn't to stop claiming Brotli support — a real Chrome does support it — it was to install the actual decoder so the claim is honest. A header that advertises a capability the client can't back is itself a fingerprint mismatch, which is exactly the class of tell this section is about.
 
+### Observed, not assumed: what the four named platforms actually do
+
+Everything above generalizes from documented anti-bot techniques. To ground it in something real, I ran a single, unauthenticated, non-repeated GET against each of the four platforms named in the brief's intro — one request per site, realistic browser headers, no login, no retry, no attempt to defeat whatever came back. This is diagnostic only and stops at observation; it is not part of the ingestion pipeline and nothing from it is scraped, stored, or reused — the scope guardrail's line (no live LinkedIn-class ingestion) still holds. The point was to replace "sites like this probably do X" with an actual answer.
+
+| Site | HTTP | What's actually in the response |
+|---|---|---|
+| **LinkedIn** | 200 | Page title claims "1,000+ Software Engineer jobs," but the HTML contains **zero** real job cards (`job-search-card__title` count: 0). reCAPTCHA v3 loads passively, scoring the request invisibly in the background. A soft wall: you get a convincing-looking page, no data. |
+| **Indeed** | 200 | Real data **is** server-rendered — 117 `jobTitle` and 27 `companyName` occurrences. But Cloudflare bot-management tokens (`cf_ts_tst`) and invisible reCAPTCHA v3 scoring are embedded in the same response. |
+| **Naukri** | 200 | Pure Next.js app shell, zero server-rendered content, no explicit block either — there's simply nothing to parse without executing JavaScript first. |
+| **Wellfound** | 200 | Also Next.js, but exposes a `__NEXT_DATA__` script tag — the framework's SSR hydration payload, sitting inline in the HTML. |
+
+Four "similar" platforms, four different postures — and each implies a different, specific engineering response, not one generic "add stealth" answer:
+
+- **LinkedIn's soft wall** means header/UA realism alone is worthless here — the gate isn't detection, it's that anonymous requests are architecturally never given real data. Getting past this requires an authenticated session, which immediately makes it an account-management problem (session pooling, per-account rate caps, ban-before-it-bans-you retirement), not a request-crafting one.
+- **Indeed's invisible scoring** is the case this project's architecture is actually built for: the first request slips through with real data, and what determines whether the tenth request also does is exactly the rate limiter, jitter, and circuit-breaker design in this codebase — cadence and pattern, not any single request's headers.
+- **Naukri's JS-only shell** means the entire `httpx`-based approach in this project is the wrong tool categorically, independent of stealth — nothing short of a real rendering engine (Playwright) gets you past the first byte, and that opens the separate headless-fingerprint problem in the table above.
+- **Wellfound's leaky `__NEXT_DATA__`** is the outlier worth flagging on its own: some SSR frameworks hand you structured JSON for free, no rendering or fingerprint-matching required, just a script tag to parse. Worth checking for on any Next.js/Nuxt-style target before reaching for a browser at all — it's the cheapest possible win when it's there.
+
 ## 2. Ingestion strategy
 
 **Rotation & pacing.** Per-request User-Agent and Accept-Language rotation (`config.USER_AGENTS`), jittered inter-request delay via `RateLimiter` (`MIN_REQUEST_INTERVAL`–`MAX_REQUEST_INTERVAL`, default 1.5–4s). A real `httpx.AsyncClient` is reused for the duration of a run rather than opening a fresh connection per request — real browsers keep connections alive too, and a client that never reuses a socket is its own tell.
