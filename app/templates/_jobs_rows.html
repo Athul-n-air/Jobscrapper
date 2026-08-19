@@ -1,0 +1,15 @@
+{% if jobs %}
+{% for j in jobs %}
+<tr>
+  <td><a href="{{ j.url }}" target="_blank" rel="noopener">{{ j.title }}</a></td>
+  <td>{{ j.company }}</td>
+  <td>{{ j.location or "—" }}</td>
+  <td>{% for t in (j.tags or [])[:4] %}<span class="tag">{{ t }}</span>{% endfor %}</td>
+  <td><span class="src-pill">{{ j.source }}</span></td>
+  <td>{{ j.posted_at[:10] if j.posted_at else "—" }}</td>
+  <td><a class="apply-btn" href="{{ j.url }}" target="_blank" rel="noopener">Apply →</a></td>
+</tr>
+{% endfor %}
+{% else %}
+<tr><td colspan="7" class="empty">No listings yet — first ingestion is running in the background.</td></tr>
+{% endif %}

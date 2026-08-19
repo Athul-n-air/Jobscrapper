@@ -1,0 +1,198 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Acdyon Job Scraper</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<div class="wrap">
+  <header class="top">
+    <div>
+      <h1>Acdyon <span class="accent">Job Scraper</span></h1>
+      <div class="subtitle">Multi-source ingestion with per-source circuit breakers · refreshes every {{ ingest_interval }} min</div>
+    </div>
+    <div class="stat-row">
+      <div class="stat"><div class="n">{{ job_count }}</div><div class="l">jobs stored</div></div>
+      <div class="stat"><div class="n">{{ statuses|length }}</div><div class="l">sources</div></div>
+    </div>
+  </header>
+
+  <section>
+    <h2>Source health</h2>
+    <div class="sources" id="sources">
+      {% for s in statuses %}
+      <div class="source-card">
+        <div class="name"><span class="dot {{ s.circuit.state }}"></span>{{ s.name }}</div>
+        <div class="meta">circuit: {{ s.circuit.state }} · consecutive failures: {{ s.circuit.consecutive_failures }}</div>
+      </div>
+      {% endfor %}
+    </div>
+  </section>
+
+  <section>
+    <h2>Last ingestion run</h2>
+    <div class="panel">
+      {% if report %}
+      <div class="meta" style="color: var(--muted); font-size: 0.85rem; margin-bottom: 10px;">
+        run {{ report.run_id }} · {{ report.jobs_ingested }} jobs ·
+        attempted {{ report.sources_attempted|join(', ') }} ·
+        succeeded {{ report.sources_succeeded|join(', ') if report.sources_succeeded else 'none' }}
+      </div>
+      <ul class="findings">
+        {% for f in report.findings %}
+        <li><span class="badge {{ f.severity }}">{{ f.severity }}</span> <span>[{{ f.source }}] {{ f.message }}</span></li>
+        {% else %}
+        <li>No findings — clean run.</li>
+        {% endfor %}
+      </ul>
+      {% else %}
+      <div class="empty">No run yet — first ingestion is kicking off in the background.</div>
+      {% endif %}
+      <div style="margin-top: 12px;">
+        <button id="ingest-btn" class="secondary">Trigger manual ingest</button>
+        <span id="ingest-status" class="ai-status"></span>
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <h2>Match jobs to your role (local Ollama agent{% if ai_model %} · {{ ai_model }}{% endif %})</h2>
+    <div class="panel">
+      <span class="ai-status {{ 'on' if ai_available else 'off' }}">
+        {{ 'agent reachable' if ai_available else 'agent unavailable in this environment' }}
+      </span>
+      <div class="toolbar" style="margin-top: 10px;">
+        <input type="text" id="profile-input" placeholder="e.g. senior backend engineer, Python, remote, fintech ok" {{ 'disabled' if not ai_available }}>
+        <button id="match-btn" {{ 'disabled' if not ai_available }}>Find matches</button>
+      </div>
+      <div id="match-results"></div>
+    </div>
+  </section>
+
+  <section>
+    <h2>Listings</h2>
+    <div class="toolbar">
+      <input type="text" id="search-input" placeholder="Search title or company...">
+      <select id="source-select">
+        <option value="">All sources</option>
+        {% for s in statuses %}
+        <option value="{{ s.name }}">{{ s.name }}</option>
+        {% endfor %}
+      </select>
+    </div>
+    <table id="jobs-table">
+      <thead>
+        <tr><th>Title</th><th>Company</th><th>Location</th><th>Tags</th><th>Source</th><th>Posted</th><th></th></tr>
+      </thead>
+      <tbody id="jobs-tbody">
+        {% include "_jobs_rows.html" %}
+      </tbody>
+    </table>
+  </section>
+
+  <footer>Acdyon Technologies Frontend Challenge — Part 1. Source: RemoteOK public API + We Work Remotely public RSS.</footer>
+</div>
+
+<script>
+function escapeHtml(s) {
+  return (s || "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+}
+
+function renderJobRows(jobs) {
+  const tbody = document.getElementById("jobs-tbody");
+  if (!jobs.length) {
+    tbody.innerHTML = '<tr><td colspan="7" class="empty">No listings match.</td></tr>';
+    return;
+  }
+  tbody.innerHTML = jobs.map(j => `
+    <tr>
+      <td><a href="${j.url}" target="_blank" rel="noopener">${escapeHtml(j.title)}</a></td>
+      <td>${escapeHtml(j.company)}</td>
+      <td>${escapeHtml(j.location || "—")}</td>
+      <td>${(j.tags || []).slice(0, 4).map(t => `<span class="tag">${escapeHtml(t)}</span>`).join("")}</td>
+      <td><span class="src-pill">${escapeHtml(j.source)}</span></td>
+      <td>${j.posted_at ? new Date(j.posted_at).toLocaleDateString() : "—"}</td>
+      <td><a class="apply-btn" href="${j.url}" target="_blank" rel="noopener">Apply →</a></td>
+    </tr>`).join("");
+}
+
+async function refreshJobs() {
+  const q = document.getElementById("search-input").value;
+  const source = document.getElementById("source-select").value;
+  const params = new URLSearchParams();
+  if (q) params.set("q", q);
+  if (source) params.set("source", source);
+  const res = await fetch("/api/jobs?" + params.toString());
+  renderJobRows(await res.json());
+}
+
+let searchTimer;
+document.getElementById("search-input").addEventListener("input", () => {
+  clearTimeout(searchTimer);
+  searchTimer = setTimeout(refreshJobs, 250);
+});
+document.getElementById("source-select").addEventListener("change", refreshJobs);
+
+document.getElementById("ingest-btn").addEventListener("click", async () => {
+  const btn = document.getElementById("ingest-btn");
+  const status = document.getElementById("ingest-status");
+  btn.disabled = true;
+  status.textContent = "running...";
+  try {
+    const res = await fetch("/api/ingest", {method: "POST"});
+    const data = await res.json();
+    if (res.status === 429) {
+      status.textContent = data.error;
+    } else {
+      status.textContent = `done: ${data.jobs_ingested} jobs ingested`;
+      refreshJobs();
+      setTimeout(() => location.reload(), 1200);
+    }
+  } catch (e) {
+    status.textContent = "failed: " + e;
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+document.getElementById("match-btn")?.addEventListener("click", async () => {
+  const profile = document.getElementById("profile-input").value.trim();
+  const results = document.getElementById("match-results");
+  if (!profile) { return; }
+  results.innerHTML = '<div class="empty">Asking the agent...</div>';
+  try {
+    const res = await fetch("/api/match", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({profile}),
+    });
+    const data = await res.json();
+    if (data.error) {
+      results.innerHTML = `<div class="empty">${escapeHtml(data.error)}</div>`;
+      return;
+    }
+    if (!data.matches.length) {
+      results.innerHTML = '<div class="empty">No strong matches in the current listings.</div>';
+      return;
+    }
+    results.innerHTML = data.matches.map(m => `
+      <div class="match-row">
+        <div>
+          <a href="${m.url}" target="_blank" rel="noopener"><strong>${escapeHtml(m.title)}</strong></a>
+          — ${escapeHtml(m.company)} <span class="src-pill">${escapeHtml(m.source)}</span>
+          <div class="ai-status" style="margin-top:2px;">${escapeHtml(m.reason || "")}</div>
+        </div>
+        <div style="display:flex; align-items:center; gap:10px;">
+          <div class="match-score">${m.score}</div>
+          <a class="apply-btn" href="${m.url}" target="_blank" rel="noopener">Apply →</a>
+        </div>
+      </div>`).join("");
+  } catch (e) {
+    results.innerHTML = `<div class="empty">request failed: ${escapeHtml(String(e))}</div>`;
+  }
+});
+</script>
+</body>
+</html>
